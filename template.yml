@@ -1,0 +1,445 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  A SAM template to deploy a clickstream ingestion pipeline:
+  API Gateway -> Kinesis Data Stream -> Kinesis Firehose -> S3 (Parquet)
+
+Resources:
+  # ----------------------------------------------------------------------------------
+  # API Gateway REST API
+  # ----------------------------------------------------------------------------------
+
+  # Defines the root API Gateway resource used to accept clickstream POST requests.
+  ClickStreamApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${AWS::StackName}-ClickStreamApi
+      Description: "API for ingesting clickstream data"
+
+  # API Resource: /clickstream
+  ClickStreamApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ClickStreamApi
+      ParentId: !GetAtt ClickStreamApi.RootResourceId
+      PathPart: clickstream
+
+  # Handles POST requests to /clickstream. It forwards Base64-encoded payloads
+  # to the Kinesis Data Stream using AWS integration.
+  ClickStreamApiMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ClickStreamApi
+      ResourceId: !Ref ClickStreamApiResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      MethodResponses:
+        - StatusCode: "200"
+        - StatusCode: "400"
+        - StatusCode: "500"
+      RequestValidatorId: !Ref ClickStreamApiRequestValidator
+      RequestModels:
+        application/json: !Ref ClickStreamApiModel
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:kinesis:action/PutRecord"
+        Credentials: !GetAtt ApiGatewayKinesisRole.Arn
+        RequestTemplates:
+          application/json: !Sub |
+            {
+              "StreamName": "${KinesisDataSource}",
+              "Data": "$input.path('$.data')",
+              "PartitionKey": "$input.path('$.deviceId')"
+            }
+        IntegrationResponses:
+          - StatusCode: 200
+            SelectionPattern: "200"
+            ResponseTemplates:
+              application/json: |
+                {
+                  "message": "Data received successfully."
+                }
+          - StatusCode: 400
+            SelectionPattern: "400"
+            ResponseTemplates:
+              application/json: |
+                {
+                  "message": "Invalid request. Please check the input data."
+                }
+          - StatusCode: 500
+            SelectionPattern: "500"
+            ResponseTemplates:
+              application/json: |
+                {
+                  "message": "Internal server error. Please try again later."
+                }
+
+  # API Gateway Request Validator to Validate Request Body
+  ClickStreamApiRequestValidator:
+    Type: AWS::ApiGateway::RequestValidator
+    Properties:
+      RestApiId: !Ref ClickStreamApi
+      ValidateRequestBody: true
+      ValidateRequestParameters: false
+
+  # API Gateway Model for Request Validation
+  ClickStreamApiModel:
+    Type: AWS::ApiGateway::Model
+    Properties:
+      RestApiId: !Ref ClickStreamApi
+      ContentType: "application/json"
+      Name: "ClickStreamRequestModel"
+      Schema:
+        "$schema": "http://json-schema.org/draft-04/schema#"
+        type: "object"
+        properties:
+          deviceId:
+            type: "string"
+          data:
+            type: "string"
+        required:
+          - deviceId
+          - data
+
+  # Custom Gateway Error Response: 400 BAD REQUEST
+  # Returns a structured error response when request body validation fails.
+  ApiGatewayBadRequestResponse:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref ClickStreamApi
+      ResponseType: BAD_REQUEST_BODY
+      StatusCode: "400"
+      ResponseTemplates:
+        application/json: |
+          {
+            "message": "Invalid request. Please check the input data."
+          }
+
+  # IAM Role for API Gateway to put records into the Kinesis Stream
+  ApiGatewayKinesisRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ApiGatewayToKinesisPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                Resource: !GetAtt KinesisDataSource.Arn
+
+  # ----------------------------------------------------------------------------------
+  # Kinesis Data Stream
+  # ----------------------------------------------------------------------------------
+  KinesisDataSource:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub ${AWS::StackName}-source
+      StreamModeDetails:
+        StreamMode: ON_DEMAND
+
+  # ----------------------------------------------------------------------------------
+  # S3 Bucket for storing  data
+  # ----------------------------------------------------------------------------------
+  ClickStreamBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${AWS::AccountId}-${AWS::StackName}-analytics-bucket
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ----------------------------------------------------------------------------------
+  # AWS Glue Resources
+  # ----------------------------------------------------------------------------------
+
+  # Defines the Glue Data Catalog database that stores metadata for the clickstream table.
+  ClickStreamGlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: clickstream_db
+
+  # AWS Glue External Table Definition
+  # Creates an external Glue table pointing to partitioned Parquet files in S3.
+  ClickStreamGlueTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref ClickStreamGlueDatabase
+      TableInput:
+        Name: clickstream
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          typeOfData: file
+        PartitionKeys:
+          - Name: year
+            Type: int
+          - Name: month
+            Type: int
+          - Name: day
+            Type: int
+        StorageDescriptor:
+          Columns:
+            - Name: order
+              Type: int
+            - Name: country
+              Type: int
+            - Name: sessionID
+              Type: int
+            - Name: page1MainCategory
+              Type: int
+            - Name: page2ClothingModel
+              Type: string
+            - Name: colour
+              Type: int
+            - Name: location
+              Type: int
+            - Name: modelPhotography
+              Type: int
+            - Name: price
+              Type: int
+            - Name: price2
+              Type: int
+            - Name: page
+              Type: int
+          Location: !Sub "s3://${ClickStreamBucket}/transformed/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          Compressed: true
+          NumberOfBuckets: -1
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+            Parameters:
+              serialization.format: "1"
+
+  # IAM Role for Athena Partition Repair Lambda
+  # Grants Lambda permission to access S3, Glue, and Athena for partition management.
+  ClickStreamAthenaLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: clickstream-athena-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AthenaExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${ClickStreamBucket}"
+                  - !Sub "arn:aws:s3:::${ClickStreamBucket}/*"
+              - Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:CreateDatabase
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartitions
+                  - glue:GetPartition
+                  - glue:BatchGetPartition
+                  - glue:CreatePartition
+                  - glue:BatchCreatePartition
+                  - glue:UpdatePartition
+                  - glue:BatchUpdatePartition
+                  - glue:DeletePartition # optional, but doesn't hurt for testing
+                  - glue:UpdateTable # sometimes invoked internally
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:StopQueryExecution
+                Resource: "*"
+
+  # AWS Lambda Function: MSCK REPAIR TABLE
+  # Runs the Athena `MSCK REPAIR TABLE` command to refresh Glue partitions.
+  RepairLambdaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: clickstream-msck-repair
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt ClickStreamAthenaLambdaRole.Arn
+      Timeout: 120
+      MemorySize: 128
+
+  # EventBridge Rule: Schedule Lambda Every 5 Minutes
+  MSCKRepairSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      Targets:
+        - Arn: !GetAtt RepairLambdaFunction.Arn
+          Id: "TargetFunctionV1"
+      State: ENABLED
+
+  # Lambda Permission for EventBridge
+  LambdaPermissionForSchedule:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RepairLambdaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt MSCKRepairSchedule.Arn
+
+  # ----------------------------------------------------------------------------------
+  # Firehose Resources
+  # ----------------------------------------------------------------------------------
+
+  # IAM Role for Firehose
+  # Grants Firehose permission to:
+  # - Read from Kinesis
+  # - Write to S3 (raw, transformed and failed records)
+  # - Access Glue schema metadata for format conversion
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-ClickStreamFirehoseRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehosePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt ClickStreamBucket.Arn
+                  - !Sub "${ClickStreamBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetTableVersion
+                  - glue:GetDatabase
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource: !GetAtt KinesisDataSource.Arn
+
+  # Firehose Delivery Stream
+  # Ingests deaggregated JSON records from Kinesis Stream and delivers them to S3.
+  # Converts input JSON → Parquet (Snappy) using Glue schema and partitions dynamically.
+  ClickStreamDeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub ${AWS::StackName}-clickstream-firehose-transform
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt KinesisDataSource.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt ClickStreamBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: "transformed/year=!{partitionKeyFromQuery:year}/month=!{partitionKeyFromQuery:month}/day=!{partitionKeyFromQuery:day}/"
+        ErrorOutputPrefix: "errors/!{firehose:error-output-type}/"
+        CompressionFormat: UNCOMPRESSED
+        DataFormatConversionConfiguration:
+          Enabled: true
+          InputFormatConfiguration:
+            Deserializer:
+              OpenXJsonSerDe:
+                CaseInsensitive: true
+          OutputFormatConfiguration:
+            Serializer:
+              ParquetSerDe:
+                Compression: SNAPPY
+          SchemaConfiguration:
+            RoleARN: !GetAtt FirehoseRole.Arn
+            DatabaseName: !Ref ClickStreamGlueDatabase
+            TableName: !Ref ClickStreamGlueTable
+            Region: !Ref AWS::Region
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: RecordDeAggregation
+              Parameters:
+                - ParameterName: SubRecordType
+                  ParameterValue: JSON
+            - Type: MetadataExtraction
+              Parameters:
+                - ParameterName: MetadataExtractionQuery
+                  ParameterValue: '{"year": .timestamp | strftime("%Y"), "month": .timestamp | strftime("%m"), "day": .timestamp | strftime("%d")}'
+                - ParameterName: JsonParsingEngine
+                  ParameterValue: JQ-1.6
+        DynamicPartitioningConfiguration:
+          Enabled: true
+          RetryOptions:
+            DurationInSeconds: 300
+        BufferingHints:
+          IntervalInSeconds: 300
+          SizeInMBs: 128
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: "/aws/kinesisfirehose/clickstream"
+          LogStreamName: "S3Delivery"
+
+  # Firehose Delivery Stream
+  # Ingests deaggregated JSON records from Kinesis Stream and delivers them to S3.
+  # Stores Compressed Raw JSONs.
+  ClickStreamDeliveryStreamRawJson:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub ${AWS::StackName}-clickstream-firehose-raw-json
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt KinesisDataSource.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt ClickStreamBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: "raw-json/"
+        ErrorOutputPrefix: "errors-raw/!{firehose:error-output-type}/"
+        CompressionFormat: GZIP
+        BufferingHints:
+          IntervalInSeconds: 300
+          SizeInMBs: 128
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: "/aws/kinesisfirehose/clickstream-raw-json"
+          LogStreamName: "S3Delivery"
